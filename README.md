@@ -111,24 +111,6 @@ tun:
 - [diagrams.md](docs/diagrams.md) - Mermaid architecture diagrams
 - Individual lab READMEs in each lab directory
 
-## Cleaning for GitHub
-
-Before pushing to a public repository, run:
-
-```bash
-./scripts/prepare-for-github.sh
-```
-
-This removes:
-- Terraform state files
-- Generated inventories (contain public IPs)
-- PKI materials (certificates and keys)
-- Provider caches
-
-## License
-
-MIT License - See [LICENSE](LICENSE) for details.
-
 ## Acknowledgments
 
 - [Slack Nebula](https://github.com/slackhq/nebula) - The mesh networking tool

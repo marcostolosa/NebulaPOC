@@ -1,0 +1,833 @@
+---
+# Lab 1: External Lighthouse - Main Playbook
+#
+# This playbook configures a complete Nebula mesh network with:
+# - lighthouse1: External lighthouse (discovery server only, no TUN)
+# - opsbox1: External operator box (lighthouse + TUN for mesh participation)
+# - relay: Traffic forwarding via socat proxies (runs without root)
+# - isolated1/2: Internal implants (reached via relay)
+# - unsafe_routes to reach non-Nebula host (secret1)
+#
+# SOCAT CAVEAT: The relay uses socat UDP proxies to forward Nebula traffic
+# from isolated nodes to external lighthouses. This is needed because isolated
+# nodes cannot reach external IPs directly. In a real implant scenario, you
+# would embed this capability in the implant itself rather than using socat.
+#
+# Run with: ansible-playbook -i inventory.ini site.yml
+
+#=============================================================================
+# PHASE 1: PREPARE ALL HOSTS
+#=============================================================================
+
+- name: "PHASE 1: Prepare all hosts with Nebula binary"
+  hosts: lighthouse:opsbox:relay:isolated
+  become: yes
+  gather_facts: yes
+  tags: [prepare]
+
+  tasks:
+    - name: "Update apt cache"
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: "Install required packages"
+      apt:
+        name: [socat, iptables, curl, jq]
+        state: present
+
+    - name: "Download Nebula binary"
+      get_url:
+        url: "https://github.com/slackhq/nebula/releases/download/v1.9.4/nebula-linux-amd64.tar.gz"
+        dest: /tmp/nebula.tar.gz
+        mode: '0644'
+
+    - name: "Extract Nebula binary"
+      unarchive:
+        src: /tmp/nebula.tar.gz
+        dest: /usr/local/bin/
+        remote_src: yes
+        mode: '0755'
+
+    - name: "Verify Nebula binary"
+      command: /usr/local/bin/nebula -version
+      register: nebula_version
+      changed_when: false
+
+    - name: "Display Nebula version"
+      debug:
+        msg: "Nebula version: {{ nebula_version.stdout }}"
+
+#=============================================================================
+# PHASE 2: GENERATE PKI ON LIGHTHOUSE1
+#=============================================================================
+
+- name: "PHASE 2: Generate Nebula PKI"
+  hosts: lighthouse1
+  become: yes
+  gather_facts: no
+  tags: [pki]
+
+  tasks:
+    - name: "Create PKI directory"
+      file:
+        path: /etc/nebula/pki
+        state: directory
+        mode: '0700'
+
+    - name: "Generate CA"
+      command: >
+        /usr/local/bin/nebula-cert ca
+        -name "Lab1 External Lighthouse CA"
+        -duration 8760h
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/ca.crt
+
+    - name: "Sign LIGHTHOUSE1 cert (discovery only)"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name lighthouse1
+        -ip 10.50.10.5/24
+        -groups lighthouse
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/lighthouse1.crt
+
+    - name: "Sign OPSBOX1 cert (CLIENT - operator workstation)"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name opsbox1
+        -ip 10.50.10.6/24
+        -groups operator
+        -subnets 192.168.100.0/24
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/opsbox1.crt
+      # NOTE: -subnets allows opsbox to access unsafe_routes to reach secret1
+
+    - name: "Sign RELAY cert"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name relay
+        -ip 10.50.10.10/24
+        -groups relay
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/relay.crt
+
+    - name: "Sign ISOLATED1 cert (gateway to secret1)"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name isolated1
+        -ip 10.50.10.20/24
+        -groups isolated
+        -subnets 192.168.100.0/24
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/isolated1.crt
+
+    - name: "Sign ISOLATED2 cert (standard implant)"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name isolated2
+        -ip 10.50.10.21/24
+        -groups isolated
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/isolated2.crt
+
+    - name: "Fetch PKI files"
+      fetch:
+        src: "/etc/nebula/pki/{{ item }}"
+        dest: "{{ playbook_dir }}/pki/"
+        flat: yes
+      loop:
+        - ca.crt
+        - ca.key
+        - lighthouse1.crt
+        - lighthouse1.key
+        - opsbox1.crt
+        - opsbox1.key
+        - relay.crt
+        - relay.key
+        - isolated1.crt
+        - isolated1.key
+        - isolated2.crt
+        - isolated2.key
+
+#=============================================================================
+# PHASE 3: CONFIGURE LIGHTHOUSE1 (discovery only, NO TUN)
+#=============================================================================
+
+- name: "PHASE 3: Configure Lighthouse1 (discovery server, no TUN)"
+  hosts: lighthouse1
+  become: yes
+  gather_facts: no
+  tags: [lighthouse]
+
+  tasks:
+    - name: "Create config directory"
+      file:
+        path: /etc/nebula
+        state: directory
+        mode: '0755'
+
+    - name: "Deploy certificates"
+      copy:
+        src: "{{ playbook_dir }}/pki/{{ item.src }}"
+        dest: "/etc/nebula/{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "ca.crt", dest: "ca.crt", mode: "0644" }
+        - { src: "lighthouse1.crt", dest: "host.crt", mode: "0644" }
+        - { src: "lighthouse1.key", dest: "host.key", mode: "0600" }
+
+    - name: "Generate lighthouse1 config (NO TUN - discovery only)"
+      copy:
+        dest: /etc/nebula/config.yml
+        mode: '0644'
+        content: |
+          # LIGHTHOUSE1 - Lab 1
+          # Discovery server ONLY - no TUN interface
+          # Cannot participate in mesh as a node
+          
+          pki:
+            ca: /etc/nebula/ca.crt
+            cert: /etc/nebula/host.crt
+            key: /etc/nebula/host.key
+          
+          listen:
+            host: 0.0.0.0
+            port: 443
+          
+          lighthouse:
+            am_lighthouse: true
+            interval: 60
+          
+          # NO TUN - this is just a discovery server
+          tun:
+            disabled: true
+          
+          punchy:
+            punch: true
+          
+          firewall:
+            outbound:
+              - port: any
+                proto: any
+                host: any
+            inbound:
+              - port: any
+                proto: icmp
+                host: any
+
+    - name: "Create systemd service"
+      copy:
+        dest: /etc/systemd/system/nebula.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Nebula Lighthouse (discovery only)
+          After=network-online.target
+          
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
+          Restart=always
+          
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: "Start lighthouse1"
+      systemd:
+        name: nebula
+        enabled: yes
+        state: restarted
+        daemon_reload: yes
+
+    - name: "Wait for lighthouse1"
+      pause:
+        seconds: 5
+
+#=============================================================================
+# PHASE 4: CONFIGURE OPSBOX1 (CLIENT - operator workstation with TUN)
+#=============================================================================
+
+- name: "PHASE 4: Configure OpsBox1 (CLIENT - operator workstation)"
+  hosts: opsbox1
+  become: yes
+  gather_facts: no
+  tags: [opsbox]
+
+  tasks:
+    - name: "Create config directory"
+      file:
+        path: /etc/nebula
+        state: directory
+        mode: '0755'
+
+    - name: "Deploy certificates"
+      copy:
+        src: "{{ playbook_dir }}/pki/{{ item.src }}"
+        dest: "/etc/nebula/{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "ca.crt", dest: "ca.crt", mode: "0644" }
+        - { src: "opsbox1.crt", dest: "host.crt", mode: "0644" }
+        - { src: "opsbox1.key", dest: "host.key", mode: "0600" }
+
+    - name: "Generate opsbox1 config (CLIENT with TUN for mesh access)"
+      copy:
+        dest: /etc/nebula/config.yml
+        mode: '0644'
+        content: |
+          # OPSBOX1 - Lab 1
+          # CLIENT (NOT a lighthouse) - operator workstation
+          # Students SSH here to access internal network via Nebula
+          
+          pki:
+            ca: /etc/nebula/ca.crt
+            cert: /etc/nebula/host.crt
+            key: /etc/nebula/host.key
+          
+          listen:
+            host: 0.0.0.0
+            port: 8443
+          
+          # NOT a lighthouse - just a client
+          lighthouse:
+            am_lighthouse: false
+            interval: 60
+            hosts:
+              - "10.50.10.5"
+          
+          # Points to external lighthouse
+          static_host_map:
+            "10.50.10.5": ["{{ lighthouse1_public_ip }}:443"]
+          
+          # HAS TUN - can participate in mesh!
+          tun:
+            dev: nebula0
+            mtu: 1300
+            unsafe_routes:
+              - route: 192.168.100.0/24
+                via: 10.50.10.20
+          
+          # Use relay for nodes that can't connect directly
+          relay:
+            am_relay: false
+            use_relays: true
+            relays:
+              - "10.50.10.10"
+          
+          punchy:
+            punch: true
+          
+          firewall:
+            outbound:
+              - port: any
+                proto: any
+                host: any
+            inbound:
+              - port: any
+                proto: any
+                host: any
+
+    - name: "Create systemd service"
+      copy:
+        dest: /etc/systemd/system/nebula.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Nebula OpsBox (lighthouse + mesh)
+          After=network-online.target
+          
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
+          Restart=always
+          
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: "Start opsbox1"
+      systemd:
+        name: nebula
+        enabled: yes
+        state: restarted
+        daemon_reload: yes
+
+    - name: "Wait for opsbox1"
+      pause:
+        seconds: 5
+
+#=============================================================================
+# PHASE 5: CONFIGURE RELAY (user-mode, no root!)
+#=============================================================================
+
+- name: "PHASE 5: Configure Relay (user-mode, socat proxies)"
+  hosts: relay
+  become: no
+  gather_facts: yes
+  tags: [relay]
+
+  tasks:
+    - name: "Create user nebula directory"
+      file:
+        path: "{{ ansible_env.HOME }}/.nebula"
+        state: directory
+        mode: '0700'
+
+    - name: "Deploy certificates"
+      copy:
+        src: "{{ playbook_dir }}/pki/{{ item.src }}"
+        dest: "{{ ansible_env.HOME }}/.nebula/{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "ca.crt", dest: "ca.crt", mode: "0644" }
+        - { src: "relay.crt", dest: "host.crt", mode: "0644" }
+        - { src: "relay.key", dest: "host.key", mode: "0600" }
+
+    - name: "Generate relay config"
+      copy:
+        dest: "{{ ansible_env.HOME }}/.nebula/config.yml"
+        mode: '0644'
+        content: |
+          # RELAY - Lab 1
+          # Runs as UNPRIVILEGED user (no root!)
+          # Forwards traffic between isolated nodes and lighthouse
+          
+          pki:
+            ca: {{ ansible_env.HOME }}/.nebula/ca.crt
+            cert: {{ ansible_env.HOME }}/.nebula/host.crt
+            key: {{ ansible_env.HOME }}/.nebula/host.key
+          
+          listen:
+            host: 0.0.0.0
+            port: 8443
+          
+          lighthouse:
+            am_lighthouse: false
+            interval: 60
+            hosts:
+              - "10.50.10.5"
+          
+          static_host_map:
+            "10.50.10.5": ["{{ lighthouse1_public_ip }}:443"]
+          
+          # NO TUN - relay only forwards encrypted packets
+          tun:
+            disabled: true
+          
+          relay:
+            am_relay: true
+            use_relays: false
+          
+          punchy:
+            punch: true
+          
+          firewall:
+            outbound:
+              - port: any
+                proto: any
+                host: any
+            inbound:
+              - port: any
+                proto: icmp
+                host: any
+
+    - name: "Enable lingering for user services"
+      become: yes
+      command: loginctl enable-linger ubuntu
+
+    - name: "Create user systemd directory"
+      file:
+        path: "{{ ansible_env.HOME }}/.config/systemd/user"
+        state: directory
+        mode: '0755'
+
+    - name: "Create nebula-relay user service"
+      copy:
+        dest: "{{ ansible_env.HOME }}/.config/systemd/user/nebula-relay.service"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Nebula Relay (user-mode, no root)
+          After=network-online.target
+          
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config %h/.nebula/config.yml
+          Restart=always
+          
+          [Install]
+          WantedBy=default.target
+
+    # SOCAT PROXY - Forward UDP from isolated nodes to external lighthouse
+    # This is needed because isolated nodes can't reach external IPs directly.
+    # A real implant would embed this capability rather than using socat.
+    # Uses port 8444 to avoid conflict with nebula-relay on 8443
+    
+    - name: "Create socat-lighthouse user service (proxy to lighthouse1)"
+      copy:
+        dest: "{{ ansible_env.HOME }}/.config/systemd/user/socat-lighthouse.service"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Socat UDP proxy to Lighthouse1 (8444 -> 443)
+          After=network-online.target
+          
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/socat UDP4-LISTEN:8444,fork,reuseaddr UDP4:{{ lighthouse1_public_ip }}:443
+          Restart=always
+          
+          [Install]
+          WantedBy=default.target
+
+    - name: "Start relay services"
+      systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: restarted
+        daemon_reload: yes
+        scope: user
+      loop:
+        - nebula-relay
+        - socat-lighthouse
+
+    - name: "Wait for relay"
+      pause:
+        seconds: 5
+
+#=============================================================================
+# PHASE 6: CONFIGURE ISOLATED NODES
+#=============================================================================
+
+- name: "PHASE 6: Configure isolated nodes (implants)"
+  hosts: isolated
+  become: yes
+  gather_facts: no
+  tags: [isolated]
+
+  tasks:
+    - name: "Create config directory"
+      file:
+        path: /etc/nebula
+        state: directory
+        mode: '0755'
+
+    - name: "Deploy certificates"
+      copy:
+        src: "{{ playbook_dir }}/pki/{{ item.src }}"
+        dest: "/etc/nebula/{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "ca.crt", dest: "ca.crt", mode: "0644" }
+        - { src: "{{ inventory_hostname }}.crt", dest: "host.crt", mode: "0644" }
+        - { src: "{{ inventory_hostname }}.key", dest: "host.key", mode: "0600" }
+
+    - name: "Generate isolated node config"
+      copy:
+        dest: /etc/nebula/config.yml
+        mode: '0644'
+        content: |
+          # ISOLATED NODE - Lab 1
+          # Reaches lighthouse via relay's socat proxy
+          # This simulates an implant in a restricted network
+          
+          pki:
+            ca: /etc/nebula/ca.crt
+            cert: /etc/nebula/host.crt
+            key: /etc/nebula/host.key
+          
+          listen:
+            host: 0.0.0.0
+            port: 8443
+          
+          lighthouse:
+            am_lighthouse: false
+            interval: 60
+            hosts:
+              - "10.50.10.5"
+          
+          # STATIC MAPPING - via relay's socat proxy
+          # In Lab 1, isolated nodes can't reach external IPs
+          # so we route through relay which proxies to lighthouse
+          # Lighthouse via socat on 8444, relay itself on 8443
+          static_host_map:
+            "10.50.10.5": ["{{ relay_private_ip }}:8444"]
+            "10.50.10.10": ["{{ relay_private_ip }}:8443"]
+          
+          tun:
+            dev: nebula0
+            mtu: 1300
+          {% if not (is_gateway | default(false) | bool) %}
+            unsafe_routes:
+              - route: 192.168.100.0/24
+                via: 10.50.10.20
+          {% endif %}
+          
+          relay:
+            am_relay: false
+            use_relays: true
+            relays:
+              - "10.50.10.10"
+          
+          punchy:
+            punch: true
+          
+          firewall:
+            outbound:
+              - port: any
+                proto: any
+                host: any
+            inbound:
+              - port: any
+                proto: any
+                host: any
+
+    - name: "Create systemd service"
+      copy:
+        dest: /etc/systemd/system/nebula.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Nebula Isolated Node
+          After=network-online.target
+          
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
+          Restart=always
+          
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: "Start nebula service"
+      systemd:
+        name: nebula
+        enabled: yes
+        state: restarted
+        daemon_reload: yes
+
+#=============================================================================
+# PHASE 7: CONFIGURE ISOLATED1 AS GATEWAY (SNAT/DNAT)
+#=============================================================================
+
+- name: "PHASE 7: Configure isolated1 as gateway to secret1"
+  hosts: isolated1
+  become: yes
+  gather_facts: yes
+  tags: [gateway]
+
+  tasks:
+    - name: "Enable IP forwarding"
+      sysctl:
+        name: net.ipv4.ip_forward
+        value: '1'
+        sysctl_set: yes
+        state: present
+        reload: yes
+
+    - name: "Find secondary ENI device"
+      shell: "ip -o link show | grep -v 'lo\\|nebula\\|ens5' | awk -F': ' '{print $2}' | head -1"
+      register: secondary_eni
+      changed_when: false
+
+    - name: "Display secondary ENI"
+      debug:
+        msg: "Secondary ENI: {{ secondary_eni.stdout }}"
+
+    - name: "Bring up secondary ENI"
+      command: "ip link set {{ secondary_eni.stdout }} up"
+      when: secondary_eni.stdout != ""
+
+    - name: "Configure secondary ENI with IP"
+      command: "ip addr add 10.0.3.10/24 dev {{ secondary_eni.stdout }}"
+      register: ip_add
+      failed_when: false
+      changed_when: ip_add.rc == 0
+
+    - name: "Add route to secret subnet"
+      command: "ip route add 10.0.3.0/24 dev {{ secondary_eni.stdout }}"
+      register: route_add
+      failed_when: false
+      changed_when: route_add.rc == 0
+
+    - name: "Add SNAT rule (Nebula -> secret1)"
+      iptables:
+        table: nat
+        chain: POSTROUTING
+        source: 10.50.10.0/24
+        destination: 10.0.3.0/24
+        jump: SNAT
+        to_source: 10.0.3.10
+        comment: "SNAT Nebula to secret subnet"
+
+    - name: "Add DNAT rule PREROUTING (192.168.100.30 -> secret1)"
+      iptables:
+        table: nat
+        chain: PREROUTING
+        in_interface: nebula0
+        destination: 192.168.100.30
+        jump: DNAT
+        to_destination: "{{ secret1_private_ip }}"
+        comment: "DNAT 192.168.100.30 to secret1"
+
+    - name: "Add DNAT rule OUTPUT (for local access)"
+      iptables:
+        table: nat
+        chain: OUTPUT
+        destination: 192.168.100.30
+        jump: DNAT
+        to_destination: "{{ secret1_private_ip }}"
+        comment: "DNAT local to secret1"
+
+#=============================================================================
+# PHASE 8: SET HOSTNAMES
+#=============================================================================
+
+- name: "PHASE 8: Set hostnames"
+  hosts: all
+  become: yes
+  gather_facts: no
+  tags: [hostnames]
+
+  tasks:
+    - name: "Set hostname"
+      hostname:
+        name: "{{ inventory_hostname }}"
+
+#=============================================================================
+# PHASE 9: VERIFY DEPLOYMENT
+#=============================================================================
+
+- name: "PHASE 9a: Verify mesh from isolated1"
+  hosts: isolated1
+  become: yes
+  gather_facts: no
+  tags: [verify]
+
+  tasks:
+    - name: "Wait for mesh"
+      pause:
+        seconds: 15
+
+    - name: "Check nebula0 interface"
+      command: ip addr show nebula0
+      register: nebula_if
+      changed_when: false
+
+    - name: "Ping lighthouse1"
+      command: ping -c 2 -W 5 10.50.10.5
+      register: ping_lh1
+      changed_when: false
+      failed_when: false
+
+    - name: "Ping opsbox1"
+      command: ping -c 2 -W 5 10.50.10.6
+      register: ping_ops
+      changed_when: false
+      failed_when: false
+
+    - name: "Ping isolated2"
+      command: ping -c 2 -W 5 10.50.10.21
+      register: ping_iso2
+      changed_when: false
+      failed_when: false
+
+    - name: "Test secret1 direct"
+      command: curl -s --connect-timeout 5 http://{{ secret1_private_ip }}
+      register: curl_direct
+      changed_when: false
+      failed_when: false
+
+    - name: "Results"
+      debug:
+        msg:
+          - "Nebula interface: UP"
+          - "Lighthouse1: {{ 'OK' if ping_lh1.rc == 0 else 'FAIL (expected - no TUN)' }}"
+          - "OpsBox1: {{ 'OK' if ping_ops.rc == 0 else 'FAIL' }}"
+          - "Isolated2: {{ 'OK' if ping_iso2.rc == 0 else 'FAIL' }}"
+          - "Secret1 direct: {{ 'OK' if curl_direct.rc == 0 else 'FAIL' }}"
+
+- name: "PHASE 9b: Verify unsafe_routes from isolated2"
+  hosts: isolated2
+  become: yes
+  gather_facts: no
+  tags: [verify]
+
+  tasks:
+    - name: "Check route to 192.168.100.30"
+      command: ip route get 192.168.100.30
+      register: route
+      changed_when: false
+      failed_when: false
+
+    - name: "Test secret1 via unsafe_routes"
+      command: curl -s --connect-timeout 10 http://192.168.100.30
+      register: curl_unsafe
+      changed_when: false
+      failed_when: false
+
+    - name: "Results"
+      debug:
+        msg:
+          - "Route: {{ route.stdout }}"
+          - "Secret1 via unsafe_routes: {{ 'OK - ' + curl_unsafe.stdout[:50] if curl_unsafe.rc == 0 else 'FAIL' }}"
+
+- name: "PHASE 9c: Verify EXTERNAL access from OpsBox1"
+  hosts: opsbox1
+  become: yes
+  gather_facts: no
+  tags: [verify]
+
+  tasks:
+    - name: "Check nebula0 interface on opsbox"
+      command: ip addr show nebula0
+      register: nebula_if
+      changed_when: false
+
+    - name: "Display opsbox nebula0"
+      debug:
+        msg: "OpsBox1 has TUN: {{ nebula_if.stdout_lines[2] | default('NO TUN!') }}"
+
+    - name: "Ping isolated1 from external opsbox"
+      command: ping -c 2 -W 5 10.50.10.20
+      register: ping_iso1
+      changed_when: false
+      failed_when: false
+
+    - name: "Ping isolated2 from external opsbox"
+      command: ping -c 2 -W 5 10.50.10.21
+      register: ping_iso2
+      changed_when: false
+      failed_when: false
+
+    - name: "Test secret1 via unsafe_routes FROM EXTERNAL OPSBOX"
+      command: curl -s --connect-timeout 10 http://192.168.100.30
+      register: curl_secret
+      changed_when: false
+      failed_when: false
+
+    - name: "EXTERNAL OPERATOR ACCESS RESULTS"
+      debug:
+        msg:
+          - "============================================"
+          - "EXTERNAL OPERATOR ACCESS FROM OPSBOX1"
+          - "============================================"
+          - ""
+          - "OpsBox1 Nebula IP: 10.50.10.6"
+          - "OpsBox1 has TUN: YES (can access mesh!)"
+          - ""
+          - "Ping isolated1 (10.50.10.20): {{ 'SUCCESS!' if ping_iso1.rc == 0 else 'FAIL' }}"
+          - "Ping isolated2 (10.50.10.21): {{ 'SUCCESS!' if ping_iso2.rc == 0 else 'FAIL' }}"
+          - ""
+          - "Secret1 via unsafe_routes (192.168.100.30):"
+          - "  {{ 'SUCCESS! ' + curl_secret.stdout[:60] if curl_secret.rc == 0 else 'FAIL' }}"
+          - ""
+          - "This proves operators can reach internal targets from"
+          - "EXTERNAL infrastructure via the Nebula mesh!"
+          - "============================================"

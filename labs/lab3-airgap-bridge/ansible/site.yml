@@ -1,0 +1,797 @@
+---
+# Lab 3: Air-Gap Bridge - Main Playbook
+#
+# This lab demonstrates command queuing across an air-gap:
+# - opsbox: EXTERNAL operator (simulated internet, connects via relay's PUBLIC IP)
+# - relay: Lighthouse + relay (handles discovery and forwarding)
+# - mobile-node: The "mule" that moves between networks
+# - airgap-target: Isolated host with secret data (NO Nebula)
+#
+# Architecture:
+#   External Subnet (10.0.0.0/24) - Simulated Internet
+#   └── opsbox - Connects via relay's PUBLIC IP
+#
+#   DMZ Subnet (10.0.1.0/24) - Perimeter
+#   ├── relay - Lighthouse + relay
+#   └── mobile-node - The "mule"
+#
+#   Private Subnet (10.0.2.0/24) - Air-Gap Zone
+#   └── airgap-target - NO Nebula
+#
+# The demo shows:
+# 1. External operator queues commands on mobile-node (via relay)
+# 2. Mobile-node "disconnects" from Nebula (simulated via iptables)
+# 3. Mobile-node executes commands against airgap-target while disconnected
+# 4. Mobile-node "reconnects" to Nebula
+# 5. External operator retrieves results via the mesh
+#
+# Run with: ansible-playbook -i inventory.ini site.yml
+
+#==============================================================================
+# PHASE 1: PREPARE ALL HOSTS
+#==============================================================================
+
+- name: "PHASE 1: Prepare all hosts with Nebula binary"
+  hosts: opsbox:relay:mobile_node
+  become: yes
+  gather_facts: yes
+  tags: [prepare]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 1: Installing Nebula and dependencies on {{ inventory_hostname }}"
+
+    - name: "Update apt cache"
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: "Install required packages"
+      apt:
+        name: [iptables, curl, jq, sshpass]
+        state: present
+
+    - name: "Download Nebula binary"
+      get_url:
+        url: "https://github.com/slackhq/nebula/releases/download/v1.9.4/nebula-linux-amd64.tar.gz"
+        dest: /tmp/nebula.tar.gz
+        mode: '0644'
+
+    - name: "Extract Nebula binary"
+      unarchive:
+        src: /tmp/nebula.tar.gz
+        dest: /usr/local/bin/
+        remote_src: yes
+        mode: '0755'
+
+    - name: "Verify Nebula binary"
+      command: /usr/local/bin/nebula -version
+      register: nebula_version
+      changed_when: false
+
+    - name: "Display Nebula version"
+      debug:
+        msg: "✓ Nebula {{ nebula_version.stdout }} installed on {{ inventory_hostname }}"
+
+#==============================================================================
+# PHASE 1b: PREPARE AIRGAP-TARGET (No Nebula, just SSH and secret file)
+#==============================================================================
+
+- name: "PHASE 1b: Prepare airgap-target with secret data"
+  hosts: airgap_target
+  become: yes
+  gather_facts: yes
+  tags: [prepare]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 1b: Setting up airgap-target (NO Nebula - isolated host)"
+
+    - name: "Create secret directory"
+      file:
+        path: /secret
+        state: directory
+        mode: '0700'
+
+    - name: "Create secret file with sensitive data"
+      copy:
+        content: |
+          ╔══════════════════════════════════════════════════════════════════╗
+          ║  TOP SECRET - AIR-GAP PROTECTED DATA                             ║
+          ╠══════════════════════════════════════════════════════════════════╣
+          ║                                                                  ║
+          ║  Classification: TOP SECRET // NOFORN                            ║
+          ║  Project: NEBULA-BRIDGE                                          ║
+          ║  Document ID: AGT-2024-SECRET-001                                ║
+          ║                                                                  ║
+          ║  This file exists ONLY on the air-gapped target.                 ║
+          ║  If you can read this via the Nebula mesh, the C2 worked!        ║
+          ║                                                                  ║
+          ║  Secret Codes:                                                   ║
+          ║    Alpha: 7X-KILO-FOXTROT-9                                      ║
+          ║    Bravo: ZEBRA-TANGO-4521                                       ║
+          ║    Charlie: OMEGA-DELTA-BRIDGE                                   ║
+          ║                                                                  ║
+          ╚══════════════════════════════════════════════════════════════════╝
+        dest: /secret/classified.txt
+        mode: '0600'
+
+    - name: "Create system info script for C2 to execute"
+      copy:
+        content: |
+          #!/bin/bash
+          echo "════════════════════════════════════════════════════════════"
+          echo "  COMMAND EXECUTION ON AIR-GAPPED TARGET"
+          echo "  Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "════════════════════════════════════════════════════════════"
+          echo ""
+          echo "HOSTNAME: $(hostname)"
+          echo "IP ADDRESSES: $(hostname -I)"
+          echo "USER: $(whoami)"
+          echo "ID: $(id)"
+          echo ""
+          echo "════════════════════════════════════════════════════════════"
+          echo "  SECRET FILE CONTENTS:"
+          echo "════════════════════════════════════════════════════════════"
+          cat /secret/classified.txt
+          echo ""
+          echo "════════════════════════════════════════════════════════════"
+          echo "  PROOF OF EXECUTION COMPLETE"
+          echo "  This output was captured while DISCONNECTED from Nebula"
+          echo "════════════════════════════════════════════════════════════"
+        dest: /secret/gather-intel.sh
+        mode: '0755'
+
+    - name: "✓ Airgap-target ready"
+      debug:
+        msg: "✓ airgap-target configured with secret data at /secret/classified.txt"
+
+#==============================================================================
+# PHASE 2: GENERATE PKI ON RELAY (acts as lighthouse)
+#==============================================================================
+
+- name: "PHASE 2: Generate Nebula PKI on relay"
+  hosts: relay
+  become: yes
+  gather_facts: no
+  tags: [pki]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 2: Generating PKI certificates on relay (lighthouse)"
+
+    - name: "Create PKI directory"
+      file:
+        path: /etc/nebula/pki
+        state: directory
+        mode: '0700'
+
+    - name: "Generate CA"
+      command: >
+        /usr/local/bin/nebula-cert ca
+        -name "Lab3 Air-Gap Bridge CA"
+        -duration 8760h
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/ca.crt
+
+    - name: "Sign RELAY cert (lighthouse + relay)"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name relay
+        -ip 10.50.10.10/24
+        -groups lighthouse,relay
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/relay.crt
+
+    - name: "Sign OPSBOX cert"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name opsbox
+        -ip 10.50.10.6/24
+        -groups operator
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/opsbox.crt
+
+    - name: "Sign MOBILE-NODE cert"
+      command: >
+        /usr/local/bin/nebula-cert sign
+        -name mobile-node
+        -ip 10.50.10.20/24
+        -groups mobile
+      args:
+        chdir: /etc/nebula/pki
+        creates: /etc/nebula/pki/mobile-node.crt
+
+    - name: "Fetch all PKI files to controller"
+      fetch:
+        src: "/etc/nebula/pki/{{ item }}"
+        dest: "/tmp/lab3-pki/"
+        flat: yes
+      loop:
+        - ca.crt
+        - ca.key
+        - relay.crt
+        - relay.key
+        - opsbox.crt
+        - opsbox.key
+        - mobile-node.crt
+        - mobile-node.key
+
+    - name: "✓ PKI generation complete"
+      debug:
+        msg: "✓ All certificates generated and fetched"
+
+#==============================================================================
+# PHASE 3: DISTRIBUTE PKI TO ALL NEBULA NODES
+#==============================================================================
+
+- name: "PHASE 3: Distribute PKI to opsbox"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+  tags: [pki]
+
+  tasks:
+    - name: "Create Nebula config directory"
+      file:
+        path: /etc/nebula
+        state: directory
+        mode: '0700'
+
+    - name: "Copy CA cert"
+      copy:
+        src: /tmp/lab3-pki/ca.crt
+        dest: /etc/nebula/ca.crt
+        mode: '0644'
+
+    - name: "Copy node cert"
+      copy:
+        src: /tmp/lab3-pki/opsbox.crt
+        dest: /etc/nebula/host.crt
+        mode: '0644'
+
+    - name: "Copy node key"
+      copy:
+        src: /tmp/lab3-pki/opsbox.key
+        dest: /etc/nebula/host.key
+        mode: '0600'
+
+- name: "PHASE 3: Distribute PKI to mobile-node"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+  tags: [pki]
+
+  tasks:
+    - name: "Create Nebula config directory"
+      file:
+        path: /etc/nebula
+        state: directory
+        mode: '0700'
+
+    - name: "Copy CA cert"
+      copy:
+        src: /tmp/lab3-pki/ca.crt
+        dest: /etc/nebula/ca.crt
+        mode: '0644'
+
+    - name: "Copy node cert"
+      copy:
+        src: /tmp/lab3-pki/mobile-node.crt
+        dest: /etc/nebula/host.crt
+        mode: '0644'
+
+    - name: "Copy node key"
+      copy:
+        src: /tmp/lab3-pki/mobile-node.key
+        dest: /etc/nebula/host.key
+        mode: '0600'
+
+#==============================================================================
+# PHASE 4: CONFIGURE NEBULA ON ALL NODES
+#==============================================================================
+
+- name: "PHASE 4: Configure relay (lighthouse + relay)"
+  hosts: relay
+  become: yes
+  gather_facts: yes
+  tags: [configure]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 4: Configuring Nebula on {{ inventory_hostname }}"
+
+    - name: "Get relay private IP"
+      set_fact:
+        relay_private_ip: "{{ ansible_default_ipv4.address }}"
+
+    - name: "Create relay config"
+      copy:
+        content: |
+          pki:
+            ca: /etc/nebula/pki/ca.crt
+            cert: /etc/nebula/pki/relay.crt
+            key: /etc/nebula/pki/relay.key
+
+          static_host_map:
+
+          lighthouse:
+            am_lighthouse: true
+            interval: 10
+
+          relay:
+            am_relay: true
+            use_relays: false
+
+          listen:
+            host: 0.0.0.0
+            port: 8443
+
+          punchy:
+            punch: true
+
+          tun:
+            disabled: true
+            dev: nebula0
+            drop_local_broadcast: false
+            drop_multicast: false
+            tx_queue: 500
+            mtu: 1300
+
+          logging:
+            level: info
+            format: text
+
+          firewall:
+            conntrack:
+              tcp_timeout: 12m
+              udp_timeout: 3m
+              default_timeout: 10m
+
+            outbound:
+              - port: any
+                proto: any
+                host: any
+
+            inbound:
+              - port: any
+                proto: any
+                host: any
+        dest: /etc/nebula/config.yml
+        mode: '0600'
+
+    - name: "Create systemd service for relay"
+      copy:
+        content: |
+          [Unit]
+          Description=Nebula Relay/Lighthouse
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/nebula.service
+        mode: '0644'
+
+    - name: "Start Nebula relay"
+      systemd:
+        name: nebula
+        daemon_reload: yes
+        enabled: yes
+        state: restarted
+
+    - name: "Wait for Nebula to start"
+      pause:
+        seconds: 3
+
+    - name: "Verify Nebula is running"
+      command: systemctl status nebula
+      register: nebula_status
+      changed_when: false
+
+    - name: "✓ Relay configured"
+      debug:
+        msg: "✓ Relay (lighthouse) running on {{ relay_private_ip }}:8443"
+
+- name: "PHASE 4: Configure opsbox (EXTERNAL - uses relay's PUBLIC IP)"
+  hosts: opsbox
+  become: yes
+  gather_facts: yes
+  tags: [configure]
+
+  tasks:
+    - name: "Create opsbox config (EXTERNAL - connects via relay's PUBLIC IP)"
+      copy:
+        content: |
+          # OpsBox is EXTERNAL (simulated internet)
+          # It connects to the internal lighthouse via relay's PUBLIC IP
+          pki:
+            ca: /etc/nebula/ca.crt
+            cert: /etc/nebula/host.crt
+            key: /etc/nebula/host.key
+
+          # CRITICAL: Use relay's PUBLIC IP since opsbox is external!
+          static_host_map:
+            "10.50.10.10": ["{{ relay_public_ip }}:8443"]
+
+          lighthouse:
+            am_lighthouse: false
+            interval: 10
+            hosts:
+              - "10.50.10.10"
+
+          relay:
+            relays:
+              - "10.50.10.10"
+            am_relay: false
+            use_relays: true
+
+          listen:
+            host: 0.0.0.0
+            port: 8443
+
+          punchy:
+            punch: true
+
+          tun:
+            disabled: false
+            dev: nebula0
+            drop_local_broadcast: false
+            drop_multicast: false
+            tx_queue: 500
+            mtu: 1300
+
+          logging:
+            level: info
+            format: text
+
+          firewall:
+            conntrack:
+              tcp_timeout: 12m
+              udp_timeout: 3m
+              default_timeout: 10m
+
+            outbound:
+              - port: any
+                proto: any
+                host: any
+
+            inbound:
+              - port: any
+                proto: any
+                host: any
+        dest: /etc/nebula/config.yml
+        mode: '0600'
+
+    - name: "Create systemd service"
+      copy:
+        content: |
+          [Unit]
+          Description=Nebula Mesh VPN
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
+          Restart=always
+          RestartSec=5
+          AmbientCapabilities=CAP_NET_ADMIN
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/nebula.service
+        mode: '0644'
+
+    - name: "Start Nebula"
+      systemd:
+        name: nebula
+        daemon_reload: yes
+        enabled: yes
+        state: restarted
+
+    - name: "Wait for Nebula to start"
+      pause:
+        seconds: 3
+
+    - name: "✓ Opsbox configured"
+      debug:
+        msg: "✓ Opsbox (EXTERNAL) configured - connects to relay at {{ relay_public_ip }}:8443"
+
+- name: "PHASE 4: Configure mobile-node"
+  hosts: mobile_node
+  become: yes
+  gather_facts: yes
+  tags: [configure]
+
+  vars:
+    relay_ip: "{{ hostvars[groups['relay'][0]]['ansible_default_ipv4']['address'] }}"
+
+  tasks:
+    - name: "Create mobile-node config"
+      copy:
+        content: |
+          pki:
+            ca: /etc/nebula/ca.crt
+            cert: /etc/nebula/host.crt
+            key: /etc/nebula/host.key
+
+          static_host_map:
+            "10.50.10.10": ["{{ relay_ip }}:8443"]
+
+          lighthouse:
+            am_lighthouse: false
+            interval: 10
+            hosts:
+              - "10.50.10.10"
+
+          relay:
+            relays:
+              - "10.50.10.10"
+            am_relay: false
+            use_relays: true
+
+          listen:
+            host: 0.0.0.0
+            port: 8443
+
+          punchy:
+            punch: true
+
+          tun:
+            disabled: false
+            dev: nebula0
+            drop_local_broadcast: false
+            drop_multicast: false
+            tx_queue: 500
+            mtu: 1300
+
+          logging:
+            level: info
+            format: text
+
+          firewall:
+            conntrack:
+              tcp_timeout: 12m
+              udp_timeout: 3m
+              default_timeout: 10m
+
+            outbound:
+              - port: any
+                proto: any
+                host: any
+
+            inbound:
+              - port: any
+                proto: any
+                host: any
+        dest: /etc/nebula/config.yml
+        mode: '0600'
+
+    - name: "Create systemd service"
+      copy:
+        content: |
+          [Unit]
+          Description=Nebula Mesh VPN
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/nebula -config /etc/nebula/config.yml
+          Restart=always
+          RestartSec=5
+          AmbientCapabilities=CAP_NET_ADMIN
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/nebula.service
+        mode: '0644'
+
+    - name: "Start Nebula"
+      systemd:
+        name: nebula
+        daemon_reload: yes
+        enabled: yes
+        state: restarted
+
+    - name: "Wait for Nebula to start"
+      pause:
+        seconds: 3
+
+    - name: "✓ Mobile-node configured"
+      debug:
+        msg: "✓ Mobile-node configured with Nebula IP 10.50.10.20"
+
+#==============================================================================
+# PHASE 5: SETUP SSH KEY FOR MOBILE-NODE TO AIRGAP-TARGET
+#==============================================================================
+
+- name: "PHASE 5: Setup SSH access from mobile-node to airgap-target"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+  tags: [ssh]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 5: Setting up SSH key for mobile-node → airgap-target"
+
+    - name: "Generate SSH key for mobile-node"
+      openssh_keypair:
+        path: /root/.ssh/id_ed25519
+        type: ed25519
+        comment: "mobile-node-to-airgap"
+      register: mobile_ssh_key
+
+    - name: "Read public key"
+      slurp:
+        src: /root/.ssh/id_ed25519.pub
+      register: mobile_pubkey
+
+    - name: "Store public key for distribution"
+      set_fact:
+        mobile_node_pubkey: "{{ mobile_pubkey.content | b64decode }}"
+
+- name: "PHASE 5b: Add mobile-node key to airgap-target"
+  hosts: airgap_target
+  become: yes
+  gather_facts: no
+  tags: [ssh]
+
+  tasks:
+    - name: "Ensure .ssh directory exists"
+      file:
+        path: /root/.ssh
+        state: directory
+        mode: '0700'
+
+    - name: "Add mobile-node public key to authorized_keys"
+      authorized_key:
+        user: root
+        key: "{{ hostvars[groups['mobile_node'][0]]['mobile_node_pubkey'] }}"
+        state: present
+
+    - name: "✓ SSH access configured"
+      debug:
+        msg: "✓ mobile-node can now SSH to airgap-target as root"
+
+#==============================================================================
+# PHASE 6: CREATE C2 DIRECTORIES ON MOBILE-NODE
+#==============================================================================
+
+- name: "PHASE 6: Create C2 queue directories on mobile-node"
+  hosts: mobile_node
+  become: yes
+  gather_facts: yes
+  tags: [c2]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 6: Creating C2 command queue structure on mobile-node"
+
+    - name: "Create C2 directories"
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /c2
+        - /c2/pending
+        - /c2/results
+
+    - name: "Get airgap-target private IP (for internal SSH from mobile-node)"
+      set_fact:
+        airgap_target_ip: "{{ airgap_target_private_ip }}"
+
+    - name: "Create command execution script"
+      copy:
+        content: |
+          #!/bin/bash
+          # C2 Command Executor - Runs pending commands against airgap-target
+          
+          PENDING_DIR="/c2/pending"
+          RESULTS_DIR="/c2/results"
+          TARGET_IP="{{ airgap_target_ip }}"
+          
+          echo "════════════════════════════════════════════════════════════════"
+          echo "  C2 EXECUTOR - Processing pending commands"
+          echo "  Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "  Target: ${TARGET_IP}"
+          echo "════════════════════════════════════════════════════════════════"
+          
+          for cmd_file in ${PENDING_DIR}/*.cmd 2>/dev/null; do
+            [ -e "$cmd_file" ] || continue
+            
+            filename=$(basename "$cmd_file" .cmd)
+            echo ""
+            echo ">>> Processing: ${filename}"
+            
+            # Execute command on airgap-target via SSH
+            ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 \
+              root@${TARGET_IP} "bash /secret/gather-intel.sh" \
+              > "${RESULTS_DIR}/${filename}.result" 2>&1
+            
+            if [ $? -eq 0 ]; then
+              echo "    ✓ Command executed successfully"
+              echo "    Results saved to: ${RESULTS_DIR}/${filename}.result"
+              mv "$cmd_file" "${PENDING_DIR}/${filename}.done"
+            else
+              echo "    ✗ Command failed"
+            fi
+          done
+          
+          echo ""
+          echo "════════════════════════════════════════════════════════════════"
+          echo "  EXECUTOR COMPLETE"
+          echo "════════════════════════════════════════════════════════════════"
+        dest: /c2/execute-commands.sh
+        mode: '0755'
+
+    - name: "✓ C2 structure ready"
+      debug:
+        msg: "✓ C2 directories created: /c2/pending, /c2/results"
+
+#==============================================================================
+# PHASE 7: VERIFY DEPLOYMENT
+#==============================================================================
+
+- name: "PHASE 7: Verify deployment"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+  tags: [verify]
+
+  tasks:
+    - name: "═══════════════════════════════════════════════════════════════"
+      debug:
+        msg: "PHASE 7: Verifying Nebula mesh connectivity"
+
+    - name: "Wait for mesh to stabilize"
+      pause:
+        seconds: 5
+
+    - name: "Test connectivity to relay"
+      command: ping -c 2 10.50.10.10
+      register: ping_relay
+      changed_when: false
+      failed_when: false
+
+    - name: "Test connectivity to mobile-node"
+      command: ping -c 2 10.50.10.20
+      register: ping_mobile
+      changed_when: false
+      failed_when: false
+
+    - name: "Deployment summary"
+      debug:
+        msg:
+          - "╔══════════════════════════════════════════════════════════════════╗"
+          - "║  LAB 3 DEPLOYMENT COMPLETE                                       ║"
+          - "╠══════════════════════════════════════════════════════════════════╣"
+          - "║                                                                  ║"
+          - "║  NEBULA MESH:                                                    ║"
+          - "║    relay (lighthouse):  10.50.10.10  {{ '✓' if ping_relay.rc == 0 else '✗' }}"
+          - "║    opsbox (operator):   10.50.10.6   (this host)"
+          - "║    mobile-node (mule):  10.50.10.20  {{ '✓' if ping_mobile.rc == 0 else '✗' }}"
+          - "║                                                                  ║"
+          - "║  AIRGAP TARGET:                                                  ║"
+          - "║    airgap-target: {{ hostvars[groups['airgap_target'][0]]['ansible_host'] }} (NO Nebula - SSH only)"
+          - "║                                                                  ║"
+          - "║  NEXT STEP:                                                      ║"
+          - "║    Run the air-gap demo:                                         ║"
+          - "║    ansible-playbook -i inventory.ini demo-airgap.yml             ║"
+          - "║                                                                  ║"
+          - "╚══════════════════════════════════════════════════════════════════╝"

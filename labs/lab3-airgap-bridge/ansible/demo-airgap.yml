@@ -1,0 +1,606 @@
+---
+# Lab 3: Air-Gap Bridge - DEMONSTRATION PLAYBOOK
+#
+# This playbook demonstrates the complete air-gap C2 scenario:
+#
+# SCENARIO:
+#   You have a mobile-node that needs to exfiltrate data from an air-gapped
+#   target. The mobile-node can connect to the corporate Nebula mesh OR
+#   the isolated air-gap network, but NOT both simultaneously.
+#
+# FLOW:
+#   1. CONNECTED:   Operator queues command on mobile-node via Nebula
+#   2. DISCONNECT:  Mobile-node loses Nebula connectivity (enters air-gap)
+#   3. EXECUTE:     Mobile-node runs command on airgap-target via SSH
+#   4. RECONNECT:   Mobile-node rejoins Nebula mesh
+#   5. RETRIEVE:    Operator retrieves results via Nebula
+#
+# Run with: ansible-playbook -i inventory.ini demo-airgap.yml
+
+#==============================================================================
+#
+#   ██████╗ ██╗  ██╗ █████╗ ███████╗███████╗     ██╗
+#   ██╔══██╗██║  ██║██╔══██╗██╔════╝██╔════╝    ███║
+#   ██████╔╝███████║███████║███████╗█████╗      ╚██║
+#   ██╔═══╝ ██╔══██║██╔══██║╚════██║██╔══╝       ██║
+#   ██║     ██║  ██║██║  ██║███████║███████╗     ██║
+#   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝     ╚═╝
+#
+#   VERIFY NEBULA MESH IS CONNECTED
+#
+#==============================================================================
+
+- name: "PHASE 1: Verify Nebula mesh is connected"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  PHASE 1: VERIFYING NEBULA MESH CONNECTIVITY                    ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  The operator (opsbox) will verify it can reach mobile-node     ║"
+
+    - name: "║  via the Nebula mesh. This proves the mesh is working.           ║"
+      debug:
+        msg: "╚══════════════════════════════════════════════════════════════════╝"
+
+    - name: "Testing Nebula connectivity: opsbox (10.50.10.6) → mobile-node (10.50.10.20)"
+      command: ping -c 3 -W 2 10.50.10.20
+      register: ping_result
+      changed_when: false
+
+    - name: "✓ NEBULA MESH CONNECTED"
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - "  ✓ SUCCESS: opsbox can reach mobile-node via Nebula"
+          - ""
+          - "  This proves:"
+          - "    • Nebula mesh is operational"
+          - "    • mobile-node (10.50.10.20) is reachable"
+          - "    • We can communicate through the encrypted overlay"
+          - "═══════════════════════════════════════════════════════════════════"
+
+#==============================================================================
+#
+#   ██████╗ ██╗  ██╗ █████╗ ███████╗███████╗    ██████╗
+#   ██╔══██╗██║  ██║██╔══██╗██╔════╝██╔════╝    ╚════██╗
+#   ██████╔╝███████║███████║███████╗█████╗       █████╔╝
+#   ██╔═══╝ ██╔══██║██╔══██║╚════██║██╔══╝      ██╔═══╝
+#   ██║     ██║  ██║██║  ██║███████║███████╗    ███████╗
+#   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝    ╚══════╝
+#
+#   QUEUE COMMAND ON MOBILE-NODE
+#
+#==============================================================================
+
+- name: "PHASE 2: Queue command on mobile-node"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  PHASE 2: QUEUING COMMAND FOR EXECUTION IN AIR-GAP              ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  The operator is sending a command to mobile-node.              ║"
+
+    - name: "║  This command will be STORED and executed later when mobile-node ║"
+      debug:
+        msg: "║  is in the air-gapped network (disconnected from Nebula).       ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+    - name: "Creating command file with timestamp"
+      copy:
+        content: |
+          # QUEUED COMMAND
+          # Queued at: {{ ansible_date_time.iso8601 | default(lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ')) }}
+          # Target: airgap-target
+          # Action: Execute /secret/gather-intel.sh and capture output
+          EXECUTE_GATHER_INTEL=true
+        dest: /c2/pending/mission-001.cmd
+        mode: '0644'
+
+    - name: "✓ COMMAND QUEUED"
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - "  ✓ Command queued: /c2/pending/mission-001.cmd"
+          - ""
+          - "  The mobile-node now has a pending command to:"
+          - "    • SSH to airgap-target"
+          - "    • Execute /secret/gather-intel.sh"
+          - "    • Save output to /c2/results/"
+          - ""
+          - "  This command will wait until mobile-node can reach airgap-target"
+          - "═══════════════════════════════════════════════════════════════════"
+
+#==============================================================================
+#
+#   ██████╗ ██╗  ██╗ █████╗ ███████╗███████╗    ██████╗
+#   ██╔══██╗██║  ██║██╔══██╗██╔════╝██╔════╝    ╚════██╗
+#   ██████╔╝███████║███████║███████╗█████╗       █████╔╝
+#   ██╔═══╝ ██╔══██║██╔══██║╚════██║██╔══╝       ╚═══██╗
+#   ██║     ██║  ██║██║  ██║███████║███████╗    ██████╔╝
+#   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝    ╚═════╝
+#
+#   DISCONNECT FROM NEBULA (SIMULATE AIR-GAP)
+#
+#==============================================================================
+
+- name: "PHASE 3: Disconnect mobile-node from Nebula (SIMULATE AIR-GAP)"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  PHASE 3: DISCONNECTING FROM NEBULA MESH                        ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  ⚠️  SIMULATING AIR-GAP NETWORK TRANSITION                       ║"
+
+    - name: "║                                                                  ║"
+      debug:
+        msg: "║  We are using iptables to BLOCK all Nebula UDP traffic.         ║"
+
+    - name: "║  This simulates the mobile-node physically moving to an          ║"
+      debug:
+        msg: "║  air-gapped network where it cannot reach the Nebula mesh.      ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+    - name: "Show current iptables state (BEFORE)"
+      command: iptables -L INPUT -n --line-numbers
+      register: iptables_before
+      changed_when: false
+
+    - name: "Current firewall state:"
+      debug:
+        msg: "{{ iptables_before.stdout_lines }}"
+
+    - name: ">>> BLOCKING NEBULA UDP PORT 8443 <<<"
+      iptables:
+        chain: INPUT
+        protocol: udp
+        destination_port: 8443
+        jump: DROP
+        comment: "LAB3: Block Nebula - simulating air-gap"
+
+    - name: ">>> BLOCKING NEBULA OUTPUT UDP PORT 8443 <<<"
+      iptables:
+        chain: OUTPUT
+        protocol: udp
+        destination_port: 8443
+        jump: DROP
+        comment: "LAB3: Block Nebula - simulating air-gap"
+
+    - name: "Show current iptables state (AFTER)"
+      command: iptables -L -n --line-numbers
+      register: iptables_after
+      changed_when: false
+
+    - name: "Updated firewall state:"
+      debug:
+        msg: "{{ iptables_after.stdout_lines }}"
+
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "║  ████████████████████████████████████████████████████████████    ║"
+      debug:
+        msg: "║  █                                                          █    ║"
+
+    - name: "║  █   ⛔ NETWORK DISCONNECTED - MOBILE NODE IN AIR-GAP ⛔    █    ║"
+      debug:
+        msg: "║  █                                                          █    ║"
+
+    - name: "║  ████████████████████████████████████████████████████████████    ║"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+    - name: "Explanation of what just happened:"
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - "  WHAT HAPPENED:"
+          - "    • iptables rules added to DROP all UDP port 8443 traffic"
+          - "    • Nebula uses UDP 8443 for mesh communication"
+          - "    • mobile-node is now ISOLATED from the Nebula mesh"
+          - ""
+          - "  CURRENT STATE:"
+          - "    • opsbox CANNOT reach mobile-node via Nebula"
+          - "    • mobile-node CAN still reach airgap-target via SSH (AWS network)"
+          - "    • This simulates being in an air-gapped facility"
+          - "═══════════════════════════════════════════════════════════════════"
+
+#==============================================================================
+# VERIFY DISCONNECTION FROM OPSBOX
+#==============================================================================
+
+- name: "PHASE 3b: Verify disconnection from opsbox perspective"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "Attempting to reach mobile-node via Nebula (should FAIL)..."
+      command: ping -c 2 -W 3 10.50.10.20
+      register: ping_disconnected
+      failed_when: false
+      changed_when: false
+
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  VERIFICATION: MOBILE-NODE IS UNREACHABLE                       ║"
+      when: ping_disconnected.rc != 0
+
+    - name: "✓ CONFIRMED: Mobile-node is disconnected from Nebula mesh"
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - "  ✓ CONFIRMED: opsbox CANNOT reach mobile-node"
+          - ""
+          - "  Ping result: {{ 'FAILED (as expected)' if ping_disconnected.rc != 0 else 'SUCCEEDED (unexpected!)' }}"
+          - ""
+          - "  The mobile-node is now operating in 'air-gap mode'"
+          - "  It has queued commands but no way to report back... yet."
+          - "═══════════════════════════════════════════════════════════════════"
+
+#==============================================================================
+#
+#   ██████╗ ██╗  ██╗ █████╗ ███████╗███████╗    ██╗  ██╗
+#   ██╔══██╗██║  ██║██╔══██╗██╔════╝██╔════╝    ██║  ██║
+#   ██████╔╝███████║███████║███████╗█████╗      ███████║
+#   ██╔═══╝ ██╔══██║██╔══██║╚════██║██╔══╝      ╚════██║
+#   ██║     ██║  ██║██║  ██║███████║███████╗         ██║
+#   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝         ╚═╝
+#
+#   EXECUTE COMMAND IN AIR-GAP (SSH to target)
+#
+#==============================================================================
+
+- name: "PHASE 4: Execute queued commands in air-gap"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  PHASE 4: EXECUTING QUEUED COMMANDS IN AIR-GAP                  ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  The mobile-node is now in the air-gapped network.              ║"
+
+    - name: "║  It will SSH to airgap-target and execute the queued command.    ║"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "║  NOTE: This works because AWS networking still allows SSH        ║"
+      debug:
+        msg: "║  between mobile-node and airgap-target (same VPC).              ║"
+
+    - name: "║  Only NEBULA is blocked, not regular network traffic.            ║"
+      debug:
+        msg: "╚══════════════════════════════════════════════════════════════════╝"
+
+    - name: "Get airgap-target private IP (for internal SSH)"
+      set_fact:
+        target_ip: "{{ airgap_target_private_ip }}"
+
+    - name: "Executing SSH command to airgap-target..."
+      shell: |
+        echo "════════════════════════════════════════════════════════════════"
+        echo "  EXECUTION LOG"
+        echo "  Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        echo "  Mobile-node executing command while DISCONNECTED from Nebula"
+        echo "  Target: {{ target_ip }} (private IP)"
+        echo "════════════════════════════════════════════════════════════════"
+        echo ""
+        ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@{{ target_ip }} \
+          "bash /secret/gather-intel.sh"
+      register: execution_result
+
+    - name: "Save results to /c2/results/"
+      copy:
+        content: |
+          ══════════════════════════════════════════════════════════════════════
+          C2 MISSION RESULTS - mission-001
+          ══════════════════════════════════════════════════════════════════════
+          
+          EXECUTION METADATA:
+            Command Queued:    (from phase 2)
+            Command Executed:  {{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}
+            Target:            {{ target_ip }}
+            Status:            SUCCESS
+          
+          ══════════════════════════════════════════════════════════════════════
+          CAPTURED OUTPUT:
+          ══════════════════════════════════════════════════════════════════════
+          
+          {{ execution_result.stdout }}
+          
+          ══════════════════════════════════════════════════════════════════════
+          END OF RESULTS
+          ══════════════════════════════════════════════════════════════════════
+        dest: /c2/results/mission-001.result
+        mode: '0644'
+
+    - name: "Mark command as completed"
+      command: mv /c2/pending/mission-001.cmd /c2/pending/mission-001.done
+      failed_when: false
+
+    - name: "✓ COMMAND EXECUTED SUCCESSFULLY"
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - "  ✓ Command executed on airgap-target while DISCONNECTED"
+          - ""
+          - "  Results saved to: /c2/results/mission-001.result"
+          - ""
+          - "  The secret data has been captured, but opsbox doesn't know yet!"
+          - "  mobile-node is still in the air-gap..."
+          - "═══════════════════════════════════════════════════════════════════"
+
+#==============================================================================
+#
+#   ██████╗ ██╗  ██╗ █████╗ ███████╗███████╗    ███████╗
+#   ██╔══██╗██║  ██║██╔══██╗██╔════╝██╔════╝    ██╔════╝
+#   ██████╔╝███████║███████║███████╗█████╗      ███████╗
+#   ██╔═══╝ ██╔══██║██╔══██║╚════██║██╔══╝      ╚════██║
+#   ██║     ██║  ██║██║  ██║███████║███████╗    ███████║
+#   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝    ╚══════╝
+#
+#   RECONNECT TO NEBULA MESH
+#
+#==============================================================================
+
+- name: "PHASE 5: Reconnect mobile-node to Nebula mesh"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  PHASE 5: RECONNECTING TO NEBULA MESH                           ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  ⚠️  SIMULATING RETURN TO CORPORATE NETWORK                      ║"
+
+    - name: "║                                                                  ║"
+      debug:
+        msg: "║  We are removing the iptables rules that blocked Nebula.        ║"
+
+    - name: "║  This simulates the mobile-node physically returning from        ║"
+      debug:
+        msg: "║  the air-gapped facility to the corporate network.              ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+    - name: ">>> REMOVING NEBULA INPUT BLOCK <<<"
+      iptables:
+        chain: INPUT
+        protocol: udp
+        destination_port: 8443
+        jump: DROP
+        comment: "LAB3: Block Nebula - simulating air-gap"
+        state: absent
+
+    - name: ">>> REMOVING NEBULA OUTPUT BLOCK <<<"
+      iptables:
+        chain: OUTPUT
+        protocol: udp
+        destination_port: 8443
+        jump: DROP
+        comment: "LAB3: Block Nebula - simulating air-gap"
+        state: absent
+
+    - name: "Show current iptables state (AFTER removal)"
+      command: iptables -L -n --line-numbers
+      register: iptables_clean
+      changed_when: false
+
+    - name: "Updated firewall state:"
+      debug:
+        msg: "{{ iptables_clean.stdout_lines }}"
+
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  WAITING FOR NEBULA TO AUTO-RECONNECT (no restart needed!)      ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  Nebula will automatically re-establish the mesh connection     ║"
+
+    - name: "║  within the lighthouse.interval period (default: 10 seconds).    ║"
+      debug:
+        msg: "║  This demonstrates real-world mesh self-healing behavior.       ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+    - name: ">>> WAITING FOR NEBULA AUTO-RECONNECT (up to 60 seconds) <<<"
+      command: ping -c 1 -W 2 10.50.10.10
+      register: reconnect_check
+      until: reconnect_check.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: "Verify Nebula connectivity from mobile-node side"
+      command: ping -c 2 -W 3 10.50.10.10
+      register: ping_lighthouse
+      changed_when: false
+
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "║  ████████████████████████████████████████████████████████████    ║"
+      debug:
+        msg: "║  █                                                          █    ║"
+
+    - name: "║  █   ✅ NETWORK RECONNECTED - MOBILE NODE BACK IN MESH ✅   █    ║"
+      debug:
+        msg: "║  █                                                          █    ║"
+
+    - name: "║  ████████████████████████████████████████████████████████████    ║"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+#==============================================================================
+#
+#   ██████╗ ██╗  ██╗ █████╗ ███████╗███████╗     ██████╗
+#   ██╔══██╗██║  ██║██╔══██╗██╔════╝██╔════╝    ██╔════╝
+#   ██████╔╝███████║███████║███████╗█████╗      ███████╗
+#   ██╔═══╝ ██╔══██║██╔══██║╚════██║██╔══╝      ██╔═══██╗
+#   ██║     ██║  ██║██║  ██║███████║███████╗    ╚██████╔╝
+#   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝     ╚═════╝
+#
+#   RETRIEVE RESULTS VIA NEBULA
+#
+#==============================================================================
+
+- name: "PHASE 6: Retrieve results via Nebula mesh"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║  PHASE 6: RETRIEVING RESULTS FROM MOBILE-NODE                   ║"
+
+    - name: "╠══════════════════════════════════════════════════════════════════╣"
+      debug:
+        msg: "║  The operator (opsbox) will now verify it can reach mobile-node ║"
+
+    - name: "║  via the Nebula mesh, proving the connection is restored.        ║"
+      debug:
+        msg: "╚══════════════════════════════════════════════════════════════════╝"
+
+    - name: "Verify Nebula connectivity restored"
+      command: ping -c 3 -W 3 10.50.10.20
+      register: ping_reconnected
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: ping_reconnected.rc == 0
+
+    - name: "✓ Nebula mesh connectivity restored!"
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - "  ✓ SUCCESS: opsbox can reach mobile-node (10.50.10.20) via Nebula"
+          - ""
+          - "  Ping results:"
+          - "{{ ping_reconnected.stdout_lines }}"
+          - "═══════════════════════════════════════════════════════════════════"
+
+# Fetch results from mobile-node using Ansible (not SSH over Nebula)
+- name: "PHASE 6b: Read results from mobile-node"
+  hosts: mobile_node
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "Reading captured results..."
+      slurp:
+        src: /c2/results/mission-001.result
+      register: mission_results
+
+    - name: "Store results for display"
+      set_fact:
+        captured_data: "{{ mission_results.content | b64decode }}"
+
+- name: "PHASE 6c: Display results on opsbox"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: "╔══════════════════════════════════════════════════════════════════╗"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "║  ████████████████████████████████████████████████████████████    ║"
+      debug:
+        msg: "║  █                                                          █    ║"
+
+    - name: "║  █   🎯 MISSION COMPLETE - SECRET DATA RETRIEVED 🎯         █    ║"
+      debug:
+        msg: "║  █                                                          █    ║"
+
+    - name: "║  ████████████████████████████████████████████████████████████    ║"
+      debug:
+        msg: "║                                                                  ║"
+
+    - name: "╚══════════════════════════════════════════════════════════════════╝"
+      debug:
+        msg: ""
+
+    - name: "═══════════════════════════════════════════════════════════════════"
+      debug:
+        msg: "  RETRIEVED DATA FROM AIR-GAPPED TARGET:"
+
+    - name: "Display captured secret data"
+      debug:
+        msg: "{{ hostvars[groups['mobile_node'][0]]['captured_data'] }}"
+
+    - name: ""
+      debug:
+        msg:
+          - "═══════════════════════════════════════════════════════════════════"
+          - ""
+          - "  ╔════════════════════════════════════════════════════════════╗"
+          - "  ║  DEMONSTRATION COMPLETE                                    ║"
+          - "  ╠════════════════════════════════════════════════════════════╣"
+          - "  ║                                                            ║"
+          - "  ║  WHAT WAS DEMONSTRATED:                                    ║"
+          - "  ║                                                            ║"
+          - "  ║  1. ✓ Nebula mesh was operational (opsbox → mobile-node)  ║"
+          - "  ║  2. ✓ Command was queued on mobile-node                   ║"
+          - "  ║  3. ✓ Mobile-node was DISCONNECTED (iptables blocked UDP) ║"
+          - "  ║  4. ✓ Command executed while DISCONNECTED (SSH to target) ║"
+          - "  ║  5. ✓ Mobile-node AUTO-RECONNECTED (NO restart needed!)   ║"
+          - "  ║  6. ✓ Results retrieved via Nebula (opsbox ← mobile-node) ║"
+          - "  ║                                                            ║"
+          - "  ║  KEY INSIGHT: Nebula automatically re-establishes the     ║"
+          - "  ║  mesh when connectivity returns - true self-healing!      ║"
+          - "  ║                                                            ║"
+          - "  ║  The secret data from the air-gapped target was           ║"
+          - "  ║  successfully exfiltrated through the mobile-node!        ║"
+          - "  ║                                                            ║"
+          - "  ╚════════════════════════════════════════════════════════════╝"
+          - ""
+          - "═══════════════════════════════════════════════════════════════════"

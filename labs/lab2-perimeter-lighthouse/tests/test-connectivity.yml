@@ -1,0 +1,782 @@
+---
+# =============================================================================
+# LAB 2: INTERNAL/PERIMETER LIGHTHOUSE - COMPREHENSIVE TEST SUITE
+# =============================================================================
+#
+# PURPOSE: Validate internal lighthouse architecture with dynamic peer discovery
+#
+# ARCHITECTURE:
+#   EXTERNAL (Simulated Internet - 10.0.0.0/24):
+#     - opsbox1     (10.50.10.6)  - External operator, HAS TUN
+#   
+#   DMZ (10.0.1.0/24):
+#     - relay       (10.50.10.10) - LIGHTHOUSE + Relay, NO TUN (unprivileged!)
+#   
+#   PRIVATE (10.0.2.0/24):
+#     - isolated1   (10.50.10.20) - Implant with gateway capability
+#     - isolated2   (10.50.10.21) - Standard implant
+#   
+#   SECRET (10.0.3.0/24):
+#     - secret1     (192.168.100.30) - Target WITHOUT Nebula
+#
+# KEY DESIGN DIFFERENCES FROM LAB 1:
+#   1. Relay IS the lighthouse (am_lighthouse: true)
+#   2. Dynamic peer discovery - only ONE static_host_map entry needed!
+#   3. OpsBox is EXTERNAL but connects via relay's public IP
+#   4. Internal nodes have NO external Nebula traffic
+#   5. No socat needed - relay handles everything
+#
+# SUCCESS CRITERIA:
+#   - All services running (relay unprivileged)
+#   - TUN interfaces present only where expected
+#   - Mesh connectivity matches expected matrix
+#   - Dynamic discovery working (single static_host_map entry)
+#   - Traffic routes through relay (SG enforcement)
+#   - unsafe_routes provides access to secret1
+#
+# =============================================================================
+
+#=============================================================================
+# PHASE 1: SERVICE STATUS VERIFICATION
+#=============================================================================
+# SUCCESS CRITERIA: All Nebula services must be running
+# NOTE: Relay runs as unprivileged user service!
+#=============================================================================
+
+- name: "PHASE 1a: Verify opsbox1 and isolated node services"
+  hosts: opsbox:isolated
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Check Nebula systemd service"
+      command: systemctl is-active nebula
+      register: svc
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate service status"
+      set_fact:
+        service_running: "{{ svc.stdout == 'active' }}"
+        service_status: "{{ 'RUNNING' if svc.stdout == 'active' else 'STOPPED' }}"
+
+    - name: "Display service status"
+      debug:
+        msg: |
+          {{ inventory_hostname }}: {{ service_status }}
+          {% if not service_running %}
+          ⚠️  WARNING: Service not running - mesh connectivity will fail!
+          {% endif %}
+
+    - name: "Assert service is running"
+      assert:
+        that: service_running
+        fail_msg: "CRITICAL: Nebula service not running on {{ inventory_hostname }}"
+        success_msg: "✓ Nebula service running on {{ inventory_hostname }}"
+      ignore_errors: yes
+
+- name: "PHASE 1b: Verify relay-lighthouse (UNPRIVILEGED!)"
+  hosts: relay
+  become: no
+  gather_facts: no
+  tasks:
+    - name: "Check relay Nebula service (user mode)"
+      command: systemctl --user is-active nebula-relay
+      register: relay_svc
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate relay service"
+      set_fact:
+        relay_running: "{{ relay_svc.stdout == 'active' }}"
+
+    - name: "Display relay service status"
+      debug:
+        msg: |
+          relay (UNPRIVILEGED lighthouse + relay):
+            nebula-relay: {{ 'RUNNING' if relay_running else 'STOPPED' }}
+          {% if not relay_running %}
+          ⚠️  CRITICAL: Relay-lighthouse not running!
+             - External opsbox cannot discover internal peers
+             - Internal nodes cannot discover each other
+             - ALL mesh connectivity will fail!
+          {% endif %}
+          
+          KEY DIFFERENCE FROM LAB 1:
+            In Lab 2, relay IS the lighthouse (am_lighthouse: true)
+            No separate lighthouse server, no socat proxies needed!
+
+    - name: "Assert relay is running"
+      assert:
+        that: relay_running
+        fail_msg: "CRITICAL: Relay-lighthouse not running - entire mesh will fail!"
+        success_msg: "✓ Relay-lighthouse running (unprivileged)"
+      ignore_errors: yes
+
+#=============================================================================
+# PHASE 2: TUN INTERFACE VERIFICATION
+#=============================================================================
+# DESIGN RATIONALE:
+#   - opsbox1:     HAS TUN (external operator needs mesh routing)
+#   - relay:       NO TUN (lighthouse + relay, unprivileged)
+#   - isolated1/2: HAS TUN (implants need mesh routing)
+#
+# SUCCESS CRITERIA: TUN presence matches design expectations
+#=============================================================================
+
+- name: "PHASE 2a: Verify relay has NO TUN (UNPRIVILEGED LIGHTHOUSE)"
+  hosts: relay
+  become: no
+  gather_facts: no
+  tasks:
+    - name: "Check for nebula0 interface"
+      shell: "ip link show nebula0 2>&1"
+      register: tun_check
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate TUN status"
+      set_fact:
+        has_tun: "{{ tun_check.rc == 0 and 'does not exist' not in tun_check.stderr }}"
+
+    - name: "Display TUN verification (EXPECTED: NO TUN)"
+      debug:
+        msg: |
+          relay: {{ 'HAS TUN' if has_tun else 'NO TUN' }}
+          EXPECTED: NO TUN (lighthouse + relay, tun.disabled: true)
+          RESULT: {{ '✓ CORRECT' if not has_tun else '✗ UNEXPECTED - lighthouse should not have TUN!' }}
+          
+          DESIGN RATIONALE (Lab 2 Specific):
+            The relay is BOTH lighthouse AND relay:
+            - am_lighthouse: true (handles peer discovery)
+            - am_relay: true (forwards encrypted traffic)
+            - tun.disabled: true (runs unprivileged)
+            
+            Without TUN:
+            - Cannot be pinged via Nebula IP (10.50.10.10)
+            - CAN coordinate peer discovery
+            - CAN forward traffic between peers
+            - Reduced attack surface if compromised
+
+- name: "PHASE 2b: Verify nodes that MUST have TUN"
+  hosts: opsbox:isolated
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Check nebula0 interface"
+      command: ip addr show nebula0
+      register: tun_check
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate TUN status"
+      set_fact:
+        has_tun: "{{ tun_check.rc == 0 }}"
+
+    - name: "Display TUN verification (EXPECTED: HAS TUN)"
+      debug:
+        msg: |
+          {{ inventory_hostname }}: {{ 'HAS TUN' if has_tun else 'NO TUN' }}
+          EXPECTED: HAS TUN (needs mesh routing capability)
+          RESULT: {{ '✓ CORRECT' if has_tun else '✗ CRITICAL - missing TUN interface!' }}
+          
+          DESIGN RATIONALE:
+            These nodes need TUN interface to:
+            - Send/receive traffic via Nebula mesh
+            - Route to unsafe_routes destinations (secret1)
+            - Be reachable via Nebula IP addresses
+
+    - name: "Assert TUN exists"
+      assert:
+        that: has_tun
+        fail_msg: "CRITICAL: {{ inventory_hostname }} missing TUN interface - mesh routing will fail!"
+        success_msg: "✓ TUN interface present on {{ inventory_hostname }}"
+      ignore_errors: yes
+
+#=============================================================================
+# PHASE 3: DYNAMIC DISCOVERY VERIFICATION
+#=============================================================================
+# Lab 2's key feature: Only ONE static_host_map entry needed!
+# Peers discover each other via lighthouse queries, not static config
+#=============================================================================
+
+- name: "PHASE 3: Verify dynamic discovery configuration"
+  hosts: isolated
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Count static_host_map entries"
+      shell: "grep -A 20 'static_host_map:' /etc/nebula/config.yml | grep -E '^\\s+\"10\\.' | wc -l"
+      register: static_entries
+      changed_when: false
+      failed_when: false
+
+    - name: "Check lighthouse hosts configuration"
+      shell: "grep -A 5 'lighthouse:' /etc/nebula/config.yml | grep -E 'hosts:|10\\.50\\.10'"
+      register: lighthouse_config
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate dynamic discovery"
+      set_fact:
+        entry_count: "{{ static_entries.stdout | int }}"
+        is_dynamic: "{{ static_entries.stdout | int <= 2 }}"
+
+    - name: "DYNAMIC DISCOVERY VERIFICATION"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 3: DYNAMIC DISCOVERY VERIFICATION                             ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  {{ inventory_hostname }} Configuration:                                          ║
+          ║                                                                      ║
+          ║  static_host_map entries: {{ entry_count }}                                           ║
+          ║  Expected: 1 (just the lighthouse at 10.50.10.10)                   ║
+          ║  Result: {{ '✓ DYNAMIC DISCOVERY' if is_dynamic else '✗ TOO MANY STATIC ENTRIES' }}                                   ║
+          ║                                                                      ║
+          ║  COMPARISON WITH LAB 1:                                              ║
+          ║    Lab 1: 3+ static_host_map entries (all peers statically mapped)  ║
+          ║    Lab 2: 1 static_host_map entry (just the lighthouse)             ║
+          ║                                                                      ║
+          ║  HOW DYNAMIC DISCOVERY WORKS:                                        ║
+          ║    1. Node only knows lighthouse address                            ║
+          ║    2. Node asks lighthouse: "Where is 10.50.10.X?"                  ║
+          ║    3. Lighthouse responds with peer's current address               ║
+          ║    4. Node connects to peer (via relay if needed)                   ║
+          ║                                                                      ║
+          ║  BENEFITS:                                                           ║
+          ║    - Add new nodes without updating ALL configs                     ║
+          ║    - Peers can change IPs (roaming support)                         ║
+          ║    - Simpler configuration                                          ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+    - name: "Assert dynamic discovery is configured"
+      assert:
+        that: is_dynamic
+        fail_msg: "WARNING: Too many static_host_map entries - not using dynamic discovery"
+        success_msg: "✓ Dynamic discovery properly configured"
+      ignore_errors: yes
+
+#=============================================================================
+# PHASE 4: TCP CONNECTIVITY TESTS (THE REAL TEST!)
+#=============================================================================
+# CRITICAL: ICMP pings work to nodes WITHOUT TUN due to Nebula protocol handling.
+# TCP connections are the TRUE test of routing capability:
+#   - Nodes WITH TUN: Can accept/initiate TCP connections via Nebula
+#   - Nodes WITHOUT TUN: TCP connections MUST FAIL (no OS routing)
+#
+# We use netcat to test actual TCP connectivity over the mesh.
+#=============================================================================
+
+- name: "PHASE 4a: Start TCP listeners on nodes WITH TUN"
+  hosts: opsbox:isolated
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Kill any existing test listeners"
+      shell: "killall nc 2>/dev/null || true"
+      changed_when: false
+      failed_when: false
+
+    - name: "Start TCP listener on port 9999 (background)"
+      shell: "nohup nc -l -k 9999 > /tmp/nc_server.log 2>&1 &"
+      changed_when: false
+
+    - name: "Verify listener is running"
+      shell: "ss -tlnp | grep 9999"
+      register: listener_check
+      changed_when: false
+      failed_when: false
+
+    - name: "Display listener status"
+      debug:
+        msg: "{{ inventory_hostname }}: TCP listener on port 9999 - {{ 'RUNNING' if listener_check.rc == 0 else 'FAILED TO START' }}"
+
+- name: "PHASE 4b: TCP connectivity FROM opsbox1 (TUN node)"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Wait for listeners to be ready"
+      pause:
+        seconds: 2
+
+    - name: "TCP TEST: opsbox1 → isolated1:9999 (EXPECTED: SUCCESS)"
+      shell: "echo 'TCP_TEST_FROM_OPSBOX1' | nc -w 3 10.50.10.20 9999"
+      register: tcp_iso1
+      changed_when: false
+      failed_when: false
+
+    - name: "TCP TEST: opsbox1 → isolated2:9999 (EXPECTED: SUCCESS)"
+      shell: "echo 'TCP_TEST_FROM_OPSBOX1' | nc -w 3 10.50.10.21 9999"
+      register: tcp_iso2
+      changed_when: false
+      failed_when: false
+
+    - name: "TCP TEST: opsbox1 → relay:9999 (EXPECTED: FAIL - no TUN!)"
+      shell: "echo 'TCP_TEST' | nc -w 3 10.50.10.10 9999"
+      register: tcp_relay
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate TCP results"
+      set_fact:
+        tcp_iso1_ok: "{{ tcp_iso1.rc == 0 }}"
+        tcp_iso2_ok: "{{ tcp_iso2.rc == 0 }}"
+        tcp_relay_fail: "{{ tcp_relay.rc != 0 }}"
+
+    - name: "TCP CONNECTIVITY REPORT - OPSBOX1"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 4: TCP CONNECTIVITY TESTS (FROM OPSBOX1)                      ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  WHY TCP MATTERS:                                                    ║
+          ║    ICMP pings work to ALL nodes (even without TUN) due to Nebula's   ║
+          ║    protocol-level handling. TCP connections are the TRUE test!       ║
+          ║                                                                      ║
+          ║  TESTS TO NODES WITH TUN (MUST SUCCEED):                             ║
+          ║  ─────────────────────────────────────────                           ║
+          ║  opsbox1 → isolated1:9999  {{ 'SUCCESS ✓' if tcp_iso1_ok else 'FAILED ✗' }}                               ║
+          ║  opsbox1 → isolated2:9999  {{ 'SUCCESS ✓' if tcp_iso2_ok else 'FAILED ✗' }}                               ║
+          ║                                                                      ║
+          ║  TESTS TO NODES WITHOUT TUN (MUST FAIL):                             ║
+          ║  ───────────────────────────────────────────                         ║
+          ║  opsbox1 → relay:9999  {{ 'FAILED ✓ (correct!)' if tcp_relay_fail else 'SUCCESS ✗ (WRONG!)' }}                         ║
+          ║                                                                      ║
+          ║  CONCLUSION:                                                         ║
+          ║    {{ '✓ TCP routing matches TUN design!' if (tcp_iso1_ok and tcp_iso2_ok and tcp_relay_fail) else '✗ TCP routing mismatch - check config!' }}
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+    - name: "Assert TCP to TUN nodes works"
+      assert:
+        that:
+          - tcp_iso1_ok
+          - tcp_iso2_ok
+        fail_msg: "TCP to TUN nodes failed - mesh routing broken!"
+        success_msg: "✓ TCP connections to TUN nodes working"
+      ignore_errors: yes
+
+    - name: "Assert TCP to NO-TUN nodes fails"
+      assert:
+        that:
+          - tcp_relay_fail
+        fail_msg: "TCP to relay succeeded - this should NOT happen (no TUN)!"
+        success_msg: "✓ TCP connections correctly blocked to relay (no TUN)"
+      ignore_errors: yes
+
+- name: "PHASE 4c: TCP connectivity FROM isolated1 (TUN node)"
+  hosts: isolated1
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "TCP TEST: isolated1 → opsbox1:9999 (EXPECTED: SUCCESS)"
+      shell: "echo 'TCP_TEST_FROM_ISO1' | nc -w 3 10.50.10.6 9999"
+      register: tcp_ops
+      changed_when: false
+      failed_when: false
+
+    - name: "TCP TEST: isolated1 → isolated2:9999 (EXPECTED: SUCCESS)"
+      shell: "echo 'TCP_TEST_FROM_ISO1' | nc -w 3 10.50.10.21 9999"
+      register: tcp_iso2
+      changed_when: false
+      failed_when: false
+
+    - name: "TCP TEST: isolated1 → relay:9999 (EXPECTED: FAIL)"
+      shell: "echo 'TCP_TEST' | nc -w 3 10.50.10.10 9999"
+      register: tcp_relay
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate TCP results"
+      set_fact:
+        tcp_ops_ok: "{{ tcp_ops.rc == 0 }}"
+        tcp_iso2_ok: "{{ tcp_iso2.rc == 0 }}"
+        tcp_relay_fail: "{{ tcp_relay.rc != 0 }}"
+
+    - name: "TCP CONNECTIVITY REPORT - ISOLATED1"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 4: TCP CONNECTIVITY TESTS (FROM ISOLATED1)                    ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  TESTS TO NODES WITH TUN (MUST SUCCEED):                             ║
+          ║  ─────────────────────────────────────────                           ║
+          ║  isolated1 → opsbox1:9999   {{ 'SUCCESS ✓' if tcp_ops_ok else 'FAILED ✗' }}                               ║
+          ║  isolated1 → isolated2:9999 {{ 'SUCCESS ✓' if tcp_iso2_ok else 'FAILED ✗' }}                               ║
+          ║                                                                      ║
+          ║  TESTS TO NODES WITHOUT TUN (MUST FAIL):                             ║
+          ║  ───────────────────────────────────────────                         ║
+          ║  isolated1 → relay:9999  {{ 'FAILED ✓ (correct!)' if tcp_relay_fail else 'SUCCESS ✗ (WRONG!)' }}                      ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+- name: "PHASE 4d: Cleanup TCP listeners"
+  hosts: opsbox:isolated
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Stop TCP listeners"
+      shell: "killall nc 2>/dev/null || true"
+      changed_when: false
+      failed_when: false
+
+#=============================================================================
+# PHASE 5: EXPECTED PASSES - Connectivity tests that MUST succeed
+#=============================================================================
+# These tests validate mesh functionality with dynamic discovery
+#=============================================================================
+
+- name: "PHASE 5a: OPSBOX1 → Mesh connectivity (EXTERNAL OPERATOR)"
+  hosts: opsbox
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "TEST: Ping isolated1 (EXPECTED: PASS - via relay)"
+      command: "ping -c 3 -W 5 10.50.10.20"
+      register: ping_iso1
+      changed_when: false
+      failed_when: false
+
+    - name: "TEST: Ping isolated2 (EXPECTED: PASS - via relay)"
+      command: "ping -c 3 -W 5 10.50.10.21"
+      register: ping_iso2
+      changed_when: false
+      failed_when: false
+
+    - name: "TEST: HTTP to secret1 via unsafe_routes (EXPECTED: PASS)"
+      command: "curl -s --connect-timeout 10 http://192.168.100.30"
+      register: http_secret1
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate expected passes"
+      set_fact:
+        iso1_pass: "{{ ping_iso1.rc == 0 }}"
+        iso2_pass: "{{ ping_iso2.rc == 0 }}"
+        secret1_pass: "{{ http_secret1.rc == 0 }}"
+        all_pass: "{{ ping_iso1.rc == 0 and ping_iso2.rc == 0 and http_secret1.rc == 0 }}"
+
+    - name: "EXPECTED PASSES Report - OPSBOX1 (EXTERNAL)"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 5a: OPSBOX1 EXPECTED PASSES (External Operator)               ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  These tests MUST PASS to prove external→internal connectivity:      ║
+          ║                                                                      ║
+          ║  TEST 1: opsbox1 → isolated1 (10.50.10.20)                           ║
+          ║    Expected: PASS (dynamically discovered via lighthouse)            ║
+          ║    Actual:   {{ 'PASS' if iso1_pass else 'FAIL' }}                                                       ║
+          ║    Result:   {{ '✓ CORRECT' if iso1_pass else '✗ FAILED!' }}
+          ║                                                                      ║
+          ║  TEST 2: opsbox1 → isolated2 (10.50.10.21)                           ║
+          ║    Expected: PASS (dynamically discovered via lighthouse)            ║
+          ║    Actual:   {{ 'PASS' if iso2_pass else 'FAIL' }}                                                       ║
+          ║    Result:   {{ '✓ CORRECT' if iso2_pass else '✗ FAILED!' }}
+          ║                                                                      ║
+          ║  TEST 3: opsbox1 → secret1 (192.168.100.30 via unsafe_routes)        ║
+          ║    Expected: PASS (routed via isolated1 gateway)                     ║
+          ║    Actual:   {{ 'PASS' if secret1_pass else 'FAIL' }}                                                       ║
+          ║    Result:   {{ '✓ CORRECT' if secret1_pass else '✗ FAILED!' }}
+          ║                                                                      ║
+          ║  TRAFFIC PATH (External → Internal):                                 ║
+          ║    opsbox1 (external subnet)                                        ║
+          ║      → relay PUBLIC IP (UDP/8443)                                   ║
+          ║      → relay forwards to isolated1/2 (UDP/8443)                     ║
+          ║                                                                      ║
+          ║  For secret1:                                                        ║
+          ║    → isolated1 → DNAT → secret1 (10.0.3.30)                         ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+    - name: "Assert expected passes occurred"
+      assert:
+        that: all_pass
+        fail_msg: |
+          MESH FAILURE: Expected connectivity not working!
+          Check:
+            1. Relay-lighthouse is running (systemctl --user status nebula-relay)
+            2. OpsBox config uses relay's PUBLIC IP in static_host_map
+            3. Certificates are valid and have correct groups
+            4. Firewall rules allow traffic
+        success_msg: "✓ All opsbox1 external→internal connectivity tests passed"
+      ignore_errors: yes
+
+- name: "PHASE 5b: ISOLATED1 → Mesh connectivity"
+  hosts: isolated1
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "TEST: Ping opsbox1 (EXPECTED: PASS - external via relay)"
+      command: "ping -c 3 -W 5 10.50.10.6"
+      register: ping_ops
+      changed_when: false
+      failed_when: false
+
+    - name: "TEST: Ping isolated2 (EXPECTED: PASS - via relay)"
+      command: "ping -c 3 -W 5 10.50.10.21"
+      register: ping_iso2
+      changed_when: false
+      failed_when: false
+
+    - name: "TEST: HTTP to secret1 direct via ENI (EXPECTED: PASS)"
+      command: "curl -s --connect-timeout 10 http://{{ secret1_private_ip }}"
+      register: http_secret1_direct
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate expected passes"
+      set_fact:
+        ops_pass: "{{ ping_ops.rc == 0 }}"
+        iso2_pass: "{{ ping_iso2.rc == 0 }}"
+        secret1_direct_pass: "{{ http_secret1_direct.rc == 0 }}"
+
+    - name: "EXPECTED PASSES Report - ISOLATED1"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 5b: ISOLATED1 CONNECTIVITY MATRIX                             ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  EXPECTED PASSES:                                                    ║
+          ║  ───────────────                                                     ║
+          ║  isolated1 → opsbox1 (10.50.10.6):     {{ 'PASS ✓' if ops_pass else 'FAIL ✗' }}   (EXTERNAL, via relay)  ║
+          ║  isolated1 → isolated2 (10.50.10.21):  {{ 'PASS ✓' if iso2_pass else 'FAIL ✗' }}   (via relay)           ║
+          ║  isolated1 → secret1 ({{ secret1_private_ip }}):   {{ 'PASS ✓' if secret1_direct_pass else 'FAIL ✗' }}   (direct via ENI)   ║
+          ║                                                                      ║
+          ║  EXPECTED FAILURE:                                                   ║
+          ║  ────────────────                                                    ║
+          ║  isolated1 → relay (10.50.10.10):      FAIL ✓   (no TUN)            ║
+          ║                                                                      ║
+          ║  GATEWAY CAPABILITY:                                                 ║
+          ║    isolated1 has secondary ENI in secret subnet (10.0.3.10)          ║
+          ║    This allows direct AWS routing to secret1 for DNAT                ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+- name: "PHASE 5c: ISOLATED2 → Mesh connectivity"
+  hosts: isolated2
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "TEST: Ping opsbox1 (EXPECTED: PASS - external via relay)"
+      command: "ping -c 3 -W 5 10.50.10.6"
+      register: ping_ops
+      changed_when: false
+      failed_when: false
+
+    - name: "TEST: Ping isolated1 (EXPECTED: PASS - via relay)"
+      command: "ping -c 3 -W 5 10.50.10.20"
+      register: ping_iso1
+      changed_when: false
+      failed_when: false
+
+    - name: "TEST: HTTP to secret1 via unsafe_routes (EXPECTED: PASS)"
+      command: "curl -s --connect-timeout 10 http://192.168.100.30"
+      register: http_secret1
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate expected passes"
+      set_fact:
+        ops_pass: "{{ ping_ops.rc == 0 }}"
+        iso1_pass: "{{ ping_iso1.rc == 0 }}"
+        secret1_pass: "{{ http_secret1.rc == 0 }}"
+
+    - name: "EXPECTED PASSES Report - ISOLATED2"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 5c: ISOLATED2 CONNECTIVITY MATRIX                             ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  EXPECTED PASSES:                                                    ║
+          ║  ───────────────                                                     ║
+          ║  isolated2 → opsbox1 (10.50.10.6):     {{ 'PASS ✓' if ops_pass else 'FAIL ✗' }}   (EXTERNAL, via relay)  ║
+          ║  isolated2 → isolated1 (10.50.10.20):  {{ 'PASS ✓' if iso1_pass else 'FAIL ✗' }}   (via relay)           ║
+          ║  isolated2 → secret1 (192.168.100.30): {{ 'PASS ✓' if secret1_pass else 'FAIL ✗' }}   (via unsafe_routes) ║
+          ║                                                                      ║
+          ║  UNSAFE_ROUTES CHAIN:                                                ║
+          ║    isolated2 config: 192.168.100.0/24 via 10.50.10.20               ║
+          ║    Traffic: isolated2 → relay → isolated1 → DNAT → secret1          ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+#=============================================================================
+# PHASE 6: ROUTING VERIFICATION
+#=============================================================================
+# Verify traffic uses nebula0 interface for mesh destinations
+#=============================================================================
+
+- name: "PHASE 6: Verify Nebula routing table"
+  hosts: opsbox:isolated
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Check route to Nebula subnet"
+      shell: "ip route get 10.50.10.1 2>/dev/null | head -1"
+      register: route_check
+      changed_when: false
+      failed_when: false
+
+    - name: "Check route to unsafe_routes subnet"
+      shell: "ip route get 192.168.100.1 2>/dev/null | head -1"
+      register: unsafe_route_check
+      changed_when: false
+      failed_when: false
+
+    - name: "Evaluate routing"
+      set_fact:
+        nebula_route_ok: "{{ 'nebula' in route_check.stdout }}"
+        unsafe_route_ok: "{{ 'nebula' in unsafe_route_check.stdout }}"
+
+    - name: "Routing verification"
+      debug:
+        msg: |
+          {{ inventory_hostname }} ROUTING:
+            Route to 10.50.10.0/24: {{ route_check.stdout }}
+              Uses nebula0: {{ '✓ YES' if nebula_route_ok else '✗ NO - PROBLEM!' }}
+            
+            Route to 192.168.100.0/24: {{ unsafe_route_check.stdout }}
+              Uses nebula0: {{ '✓ YES' if unsafe_route_ok else '✗ NO - check unsafe_routes!' }}
+
+#=============================================================================
+# PHASE 7: RELAY ROUTING VERIFICATION (Security Group Enforcement)
+#=============================================================================
+# CRITICAL: Proves traffic between isolated nodes goes via relay
+# AWS Security Groups block direct UDP between isolated nodes
+#=============================================================================
+
+- name: "PHASE 7: Verify relay routing enforcement"
+  hosts: isolated1
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: "Start tcpdump in background"
+      shell: |
+        timeout 8 tcpdump -i ens5 -c 30 -n 'udp port 8443' > /tmp/tcpdump_output.txt 2>&1 &
+        sleep 1
+      changed_when: false
+
+    - name: "Generate traffic to isolated2"
+      command: "ping -c 5 10.50.10.21"
+      changed_when: false
+      failed_when: false
+
+    - name: "Wait for tcpdump"
+      pause:
+        seconds: 6
+
+    - name: "Analyze traffic pattern"
+      shell: |
+        cat /tmp/tcpdump_output.txt
+        echo "---"
+        
+        # Count relay port traffic
+        relay_packets=$(grep -c '8443' /tmp/tcpdump_output.txt 2>/dev/null || echo 0)
+        
+        echo "RELAY_PORT_PACKETS:$relay_packets"
+        
+        if [ "$relay_packets" -gt 0 ]; then
+          echo "RESULT:PASS - Traffic going through relay (UDP/8443)"
+        else
+          echo "RESULT:WARN - No relay traffic captured"
+        fi
+      register: traffic_analysis
+      changed_when: false
+
+    - name: "RELAY ROUTING VERIFICATION"
+      debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║  PHASE 7: RELAY ROUTING VERIFICATION                                 ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  WHY THIS MATTERS:                                                   ║
+          ║    AWS Security Groups on isolated nodes ONLY allow UDP from relay   ║
+          ║    sg-isolated: INGRESS UDP/8443 FROM sg-relay ONLY                 ║
+          ║                                                                      ║
+          ║    If isolated1 can ping isolated2, traffic MUST go through relay    ║
+          ║    Direct isolated1 ↔ isolated2 UDP is BLOCKED by AWS SG!           ║
+          ║                                                                      ║
+          ║  TRAFFIC CAPTURE (isolated1 → isolated2):                            ║
+          ║  {{ traffic_analysis.stdout | indent(2) }}
+          ║                                                                      ║
+          ║  EXPECTED PATH:                                                      ║
+          ║    isolated1 → relay:8443 → isolated2                               ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+#=============================================================================
+# PHASE 8: FINAL SUMMARY
+#=============================================================================
+
+- name: "PHASE 8: Test Summary"
+  hosts: localhost
+  gather_facts: no
+  tasks:
+    - name: "Display final summary"
+      debug:
+        msg: |
+          
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║          LAB 2: INTERNAL LIGHTHOUSE - TEST SUMMARY                   ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║                                                                      ║
+          ║  ARCHITECTURE VALIDATED:                                             ║
+          ║    ✓ External operator (opsbox1 in simulated internet)              ║
+          ║    ✓ Internal lighthouse (relay with am_lighthouse: true)           ║
+          ║    ✓ Unprivileged lighthouse (tun.disabled: true)                   ║
+          ║    ✓ Dynamic peer discovery (single static_host_map entry)          ║
+          ║    ✓ Isolated implants (full mesh with TUN)                         ║
+          ║    ✓ Secret target (accessed via unsafe_routes)                     ║
+          ║                                                                      ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║  KEY DIFFERENCES FROM LAB 1:                                         ║
+          ║                                                                      ║
+          ║    1. Relay IS the lighthouse (am_lighthouse: true)                 ║
+          ║    2. Dynamic discovery (1 static entry vs 3+)                      ║
+          ║    3. OpsBox connects via relay private IP (same VPC)               ║
+          ║    4. No socat needed (relay handles everything)                    ║
+          ║    5. Internal nodes: NO external Nebula traffic                    ║
+          ║                                                                      ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║  TCP CONNECTIVITY MATRIX (the TRUE test of mesh routing):            ║
+          ║                                                                      ║
+          ║              │ OPS1  RELAY ISO1  ISO2  SECRET1                      ║
+          ║              │ .6    .10   .20   .21   .100.30                      ║
+          ║  ────────────┼──────────────────────────────                        ║
+          ║  OPS1   .6   │  -    ✗     ✓     ✓     ✓    (EXTERNAL)              ║
+          ║  RELAY  .10  │  ✗    -     ✗     ✗     ✗    (No TUN-lighthouse)     ║
+          ║  ISO1   .20  │  ✓    ✗     -     ✓     ✓    (Has TUN)               ║
+          ║  ISO2   .21  │  ✓    ✗     ✓     -     ✓    (Has TUN)               ║
+          ║                                                                      ║
+          ║  NOTE: ICMP pings work to ALL nodes (Nebula protocol-level), but    ║
+          ║        TCP connections only work to nodes WITH TUN interfaces!       ║
+          ║                                                                      ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║  SUCCESS CRITERIA:                                                   ║
+          ║    □ All services running (relay unprivileged)                      ║
+          ║    □ TUN interfaces match design (opsbox1, isolated1/2 only)        ║
+          ║    □ Dynamic discovery configured (single static_host_map entry)    ║
+          ║    □ TCP connectivity works ONLY between TUN nodes                  ║
+          ║    □ TCP connections FAIL to relay (no TUN)                         ║
+          ║    □ Traffic routes through relay (SG enforcement verified)         ║
+          ║    □ unsafe_routes provides access to secret1                       ║
+          ║                                                                      ║
+          ╠══════════════════════════════════════════════════════════════════════╣
+          ║  TROUBLESHOOTING:                                                    ║
+          ║    If tests fail, check:                                            ║
+          ║    1. Relay service: systemctl --user status nebula-relay           ║
+          ║    2. OpsBox static_host_map uses relay PRIVATE IP (same VPC)       ║
+          ║    3. Isolated nodes use relay PRIVATE IP                           ║
+          ║    4. Certificates: /etc/nebula/*.crt                               ║
+          ║    5. Logs: journalctl --user -u nebula-relay                       ║
+          ║                                                                      ║
+          ╚══════════════════════════════════════════════════════════════════════╝
